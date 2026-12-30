@@ -1,6 +1,9 @@
 use burn::{
     module::Module,
-    nn::{Dropout, Embedding, LayerNorm, Linear},
+    nn::{
+        Dropout, Embedding, EmbeddingConfig, Initializer, LayerNorm, LayerNormConfig, Linear,
+        LinearConfig,
+    },
     prelude::*,
 };
 
@@ -54,6 +57,11 @@ pub struct SimpleGptConfig {
 
 impl SimpleGptConfig {
     pub fn init<B: Backend>(&self, device: &B::Device) -> SimpleGptModel<B> {
+        let initializer = Initializer::Normal {
+            mean: 0.0,
+            std: 0.02,
+        };
+
         let mut trf_blocks = Vec::new();
         for _ in 0..self.n_layers {
             trf_blocks.push(
@@ -70,14 +78,94 @@ impl SimpleGptConfig {
         }
 
         SimpleGptModel {
-            tok_emb: nn::EmbeddingConfig::new(self.vocab_size, self.emb_dim).init(device),
-            pos_emb: nn::EmbeddingConfig::new(self.context_len, self.emb_dim).init(device),
-            drop_emb: nn::DropoutConfig::new(self.drop_rate).init(),
-            trf_blocks: trf_blocks,
-            final_norm: nn::LayerNormConfig::new(self.emb_dim).init(device),
-            out_head: nn::LinearConfig::new(self.emb_dim, self.vocab_size)
+            tok_emb: EmbeddingConfig::new(self.vocab_size, self.emb_dim)
+                .with_initializer(initializer.clone())
+                .init(device),
+            pos_emb: EmbeddingConfig::new(self.context_len, self.emb_dim)
+                .with_initializer(initializer.clone())
+                .init(device),
+            drop_emb: burn::nn::DropoutConfig::new(self.drop_rate).init(),
+            trf_blocks,
+            final_norm: LayerNormConfig::new(self.emb_dim).init(device),
+            out_head: LinearConfig::new(self.emb_dim, self.vocab_size)
                 .with_bias(self.bias)
+                .with_initializer(initializer)
                 .init(device),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::backend::NdArray;
+    use burn::tensor::TensorData;
+
+    type TestBackend = NdArray<f32, i32>;
+
+    fn test_config() -> SimpleGptConfig {
+        SimpleGptConfig::new(32, 16)
+            .with_context_len(8)
+            .with_drop_rate(0.0)
+            .with_n_layers(2)
+            .with_n_heads(4)
+            .with_bias(false)
+    }
+
+    fn int_tensor<const D: usize>(
+        values: Vec<i32>,
+        shape: [usize; D],
+        device: &burn::tensor::Device<TestBackend>,
+    ) -> Tensor<TestBackend, D, Int> {
+        Tensor::from_data(TensorData::new(values, shape), device)
+    }
+
+    #[test]
+    fn forward_outputs_vocab_logits() {
+        let device = Default::default();
+        let model = test_config().init::<TestBackend>(&device);
+        let input = int_tensor(vec![0, 1, 2, 3, 4, 5], [2, 3], &device);
+
+        let logits = model.forward(input);
+
+        assert_eq!(logits.dims(), [2, 3, 32]);
+    }
+
+    #[test]
+    fn future_tokens_do_not_affect_past_logits() {
+        let device = Default::default();
+        let model = test_config().init::<TestBackend>(&device);
+
+        let prefix = vec![1i32, 2, 3, 4, 5];
+        let mut a = prefix.clone();
+        a.push(6);
+        let mut b = prefix;
+        b.push(9);
+
+        let logits_a = model.forward(int_tensor(a, [1, 6], &device));
+        let logits_b = model.forward(int_tensor(b, [1, 6], &device));
+
+        let past_a = logits_a.clone().slice([0..1, 0..5]);
+        let past_b = logits_b.clone().slice([0..1, 0..5]);
+        assert!(
+            past_a.all_close(past_b, None, None),
+            "causal mask leaked future tokens into earlier positions"
+        );
+
+        let last_a = logits_a.slice([0..1, 5..6]);
+        let last_b = logits_b.slice([0..1, 5..6]);
+        assert!(
+            !last_a.all_close(last_b, None, None),
+            "last position should depend on the last input token"
+        );
+    }
+
+    #[test]
+    fn forward_works_with_full_context() {
+        let device = Default::default();
+        let model = test_config().init::<TestBackend>(&device);
+        let input = int_tensor((0..8).collect(), [1, 8], &device);
+        let logits = model.forward(input);
+        assert_eq!(logits.dims(), [1, 8, 32]);
     }
 }

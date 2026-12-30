@@ -1,5 +1,5 @@
 use burn::{
-    nn::{Dropout, DropoutConfig, Linear, LinearConfig},
+    nn::{Dropout, DropoutConfig, Initializer, Linear, LinearConfig},
     prelude::*,
     tensor::{activation::softmax, Tensor},
 };
@@ -11,14 +11,14 @@ pub struct MultiHeadAttention<B: Backend> {
     w_value: Linear<B>,
     out_proj: Linear<B>,
     dropout: Dropout,
-    mask: Tensor<B, 2>,
+    mask: Tensor<B, 2, Bool>,
     num_heads: usize,
     head_dim: usize,
 }
 
 impl<B: Backend> MultiHeadAttention<B> {
     pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
-        let [b, num_tokens] = x.shape().dims();
+        let [b, num_tokens, _] = x.shape().dims();
 
         let keys =
             self.w_key
@@ -41,7 +41,6 @@ impl<B: Backend> MultiHeadAttention<B> {
         attn_scores = attn_scores.mask_fill(
             self.mask
                 .clone()
-                .bool()
                 .slice([0..num_tokens, 0..num_tokens])
                 .unsqueeze()
                 .repeat(&[b, 0]),
@@ -76,26 +75,37 @@ impl MultiHeadAttentionConfig {
             self.d_out % self.num_heads == 0,
             "d_out must be divisible by num_heads"
         );
+        let initializer = Initializer::Normal {
+            mean: 0.0,
+            std: 0.02,
+        };
 
         MultiHeadAttention {
             num_heads: self.num_heads,
             head_dim: self.d_out / self.num_heads,
             w_query: LinearConfig::new(self.d_in, self.d_out)
                 .with_bias(self.qkv_bias)
+                .with_initializer(initializer.clone())
                 .init(device),
             w_key: LinearConfig::new(self.d_in, self.d_out)
                 .with_bias(self.qkv_bias)
+                .with_initializer(initializer.clone())
                 .init(device),
             w_value: LinearConfig::new(self.d_in, self.d_out)
                 .with_bias(self.qkv_bias)
+                .with_initializer(initializer.clone())
                 .init(device),
-            out_proj: LinearConfig::new(self.d_out, self.d_out).init(device),
+            out_proj: LinearConfig::new(self.d_out, self.d_out)
+                .with_bias(self.qkv_bias)
+                .with_initializer(initializer)
+                .init(device),
             dropout: DropoutConfig::new(self.dropout).init(),
-            mask: Tensor::ones(
+            mask: Tensor::<B, 2>::ones(
                 Shape::new([self.context_length, self.context_length]),
                 device,
             )
-            .triu(1),
+            .triu(1)
+            .bool(),
         }
     }
 }
