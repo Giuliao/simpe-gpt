@@ -37,9 +37,24 @@ impl<B: Backend> SimpleGptModel<B> {
         x = self.final_norm.forward(x);
         self.out_head.forward(x)
     }
+
+    /// Number of trainable scalar parameters in the model.
+    pub fn num_params(&self) -> usize {
+        let mut total = 0usize;
+        self.visit(&mut ParamCounter(&mut total));
+        total
+    }
 }
 
-#[derive(Config)]
+struct ParamCounter<'a>(&'a mut usize);
+
+impl<'a, B: Backend> burn::module::ModuleVisitor<B> for ParamCounter<'a> {
+    fn visit_float<const D: usize>(&mut self, _id: burn::module::ParamId, tensor: &Tensor<B, D>) {
+        *self.0 += tensor.dims().iter().product::<usize>();
+    }
+}
+
+#[derive(Config, Debug)]
 pub struct SimpleGptConfig {
     pub vocab_size: usize,
     pub emb_dim: usize,
