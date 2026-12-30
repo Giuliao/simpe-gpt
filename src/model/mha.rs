@@ -4,6 +4,15 @@ use burn::{
     tensor::{activation::softmax, Tensor},
 };
 
+/// Cached keys and values for one attention layer.
+///
+/// Shapes are `[batch, num_heads, cached_len, head_dim]`.
+#[derive(Debug, Clone)]
+pub struct LayerKvCache<B: Backend> {
+    pub key: Tensor<B, 4>,
+    pub value: Tensor<B, 4>,
+}
+
 #[derive(Module, Debug)]
 pub struct MultiHeadAttention<B: Backend> {
     w_query: Linear<B>,
@@ -52,6 +61,77 @@ impl<B: Backend> MultiHeadAttention<B> {
         let context_vec = attn_weights.matmul(values).swap_dims(1, 2).reshape([
             b,
             num_tokens,
+            self.num_heads * self.head_dim,
+        ]);
+
+        self.out_proj.forward(context_vec)
+    }
+
+    /// Forward pass for incremental decoding using a per-layer K/V cache.
+    ///
+    /// `x` contains only the new tokens `[batch, num_new, d_model]` and
+    /// `position_offset` is the number of tokens already cached. The cache is
+    /// updated in place with the newly computed keys and values.
+    pub fn forward_with_cache(
+        &self,
+        x: Tensor<B, 3>,
+        cache: &mut Option<LayerKvCache<B>>,
+        position_offset: usize,
+    ) -> Tensor<B, 3> {
+        let [b, num_new, _] = x.shape().dims();
+
+        let queries = self
+            .w_query
+            .forward(x.clone())
+            .reshape([b, num_new, self.num_heads, self.head_dim])
+            .swap_dims(1, 2);
+        let keys = self
+            .w_key
+            .forward(x.clone())
+            .reshape([b, num_new, self.num_heads, self.head_dim])
+            .swap_dims(1, 2);
+        let values = self
+            .w_value
+            .forward(x)
+            .reshape([b, num_new, self.num_heads, self.head_dim])
+            .swap_dims(1, 2);
+
+        let (keys, values) = match cache.take() {
+            Some(prev) => (
+                Tensor::cat(vec![prev.key, keys], 2),
+                Tensor::cat(vec![prev.value, values], 2),
+            ),
+            None => (keys, values),
+        };
+        let total_len = keys.dims()[2];
+        assert!(
+            position_offset + num_new <= self.mask.dims()[0],
+            "cached sequence length {} exceeds context length {}",
+            position_offset + num_new,
+            self.mask.dims()[0]
+        );
+        *cache = Some(LayerKvCache {
+            key: keys.clone(),
+            value: values.clone(),
+        });
+
+        let mut attn_scores = queries.matmul(keys.swap_dims(2, 3));
+        // Queries sit at absolute positions `position_offset..position_offset + num_new`
+        // and attend to all cached keys `0..total_len`.
+        attn_scores = attn_scores.mask_fill(
+            self.mask
+                .clone()
+                .slice([position_offset..position_offset + num_new, 0..total_len])
+                .unsqueeze::<4>()
+                .repeat(&[b, 0, 0, 0]),
+            f64::NEG_INFINITY,
+        );
+
+        let mut attn_weights = softmax(attn_scores.div_scalar((self.head_dim as f64).sqrt()), 3);
+        attn_weights = self.dropout.forward(attn_weights);
+        let context_vec = attn_weights.matmul(values).swap_dims(1, 2).reshape([
+            b,
+            num_new,
             self.num_heads * self.head_dim,
         ]);
 

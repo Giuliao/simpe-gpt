@@ -5,7 +5,7 @@ use burn::prelude::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use crate::model::gpt::SimpleGptModel;
+use crate::model::gpt::{KvCache, SimpleGptModel};
 use crate::tokenizer::CharTokenizer;
 
 /// Decoding parameters for autoregressive sampling.
@@ -123,10 +123,52 @@ fn argmax(logits: &[f32]) -> usize {
     best
 }
 
-/// Autoregressively generate text starting from `prompt`.
+fn encode_prompt(
+    tokenizer: &CharTokenizer,
+    prompt: &str,
+    max_new_tokens: usize,
+) -> Result<Vec<usize>> {
+    let tokens = tokenizer
+        .encode(prompt)
+        .map_err(|err| anyhow::anyhow!("failed to encode prompt: {err}"))?;
+    if tokens.is_empty() && max_new_tokens > 0 {
+        bail!("prompt must contain at least one character");
+    }
+    Ok(tokens)
+}
+
+fn decode_tokens(tokenizer: &CharTokenizer, tokens: &[usize]) -> Result<String> {
+    tokenizer
+        .decode(tokens)
+        .map_err(|err| anyhow::anyhow!("failed to decode generated tokens: {err}"))
+}
+
+fn ids_tensor<B: Backend>(ids: &[usize], device: &B::Device) -> Tensor<B, 2, Int> {
+    let values: Vec<B::IntElem> = ids
+        .iter()
+        .map(|&id| (id as i64).elem::<B::IntElem>())
+        .collect();
+    Tensor::<B, 2, Int>::from_data(TensorData::new(values, [1, ids.len()]), device)
+}
+
+fn last_position_logits<B: Backend>(logits: Tensor<B, 3>) -> Result<Vec<f32>> {
+    let [_, seq_len, vocab_size] = logits.dims();
+    let last_logits = logits
+        .slice([0..1, seq_len - 1..seq_len])
+        .reshape([vocab_size])
+        .into_data()
+        .convert::<f32>();
+    last_logits
+        .to_vec::<f32>()
+        .map_err(|err| anyhow::anyhow!("failed to read logits: {err:?}"))
+}
+
+/// Autoregressively generate text starting from `prompt` using a K/V cache.
 ///
 /// The returned string contains the prompt followed by up to `max_new_tokens`
-/// generated characters.
+/// generated characters. Within the model context window every step only
+/// processes the newly generated token; once the window is full the cache is
+/// rebuilt from the trailing context tokens, matching the uncached decoder.
 pub fn generate<B: Backend>(
     model: &SimpleGptModel<B>,
     tokenizer: &CharTokenizer,
@@ -135,44 +177,75 @@ pub fn generate<B: Backend>(
     sampling: &SamplingConfig,
     device: &B::Device,
 ) -> Result<String> {
-    let mut tokens = tokenizer
-        .encode(prompt)
-        .map_err(|err| anyhow::anyhow!("failed to encode prompt: {err}"))?;
-    if tokens.is_empty() && max_new_tokens > 0 {
-        bail!("prompt must contain at least one character");
+    let mut tokens = encode_prompt(tokenizer, prompt, max_new_tokens)?;
+    if max_new_tokens == 0 {
+        return decode_tokens(tokenizer, &tokens);
     }
 
+    let mut rng = StdRng::seed_from_u64(sampling.seed);
+    let context_len = model.max_context();
+    let mut cache = KvCache::<B>::new();
+
+    // Prefill the trailing context window of the prompt.
+    let prefill_start = tokens.len().saturating_sub(context_len);
+    let prefill: Vec<usize> = tokens[prefill_start..].to_vec();
+    let mut cached_len = prefill.len();
+    let logits = model.forward_with_cache(ids_tensor::<B>(&prefill, device), &mut cache);
+    let mut next_logits = last_position_logits(logits)?;
+
+    for generated in 0..max_new_tokens {
+        let next = sample_token(&next_logits, sampling, &mut rng);
+        tokens.push(next);
+        if generated + 1 == max_new_tokens {
+            break;
+        }
+
+        if cached_len < context_len {
+            // Only the newly generated token needs to go through the model.
+            let input = ids_tensor::<B>(&[next], device);
+            let logits = model.forward_with_cache(input, &mut cache);
+            next_logits = last_position_logits(logits)?;
+            cached_len += 1;
+        } else {
+            // Context window is full: rebuild the cache from the trailing window.
+            let mut fresh_cache = KvCache::<B>::new();
+            let window = &tokens[tokens.len() - context_len..];
+            let logits =
+                model.forward_with_cache(ids_tensor::<B>(window, device), &mut fresh_cache);
+            cache = fresh_cache;
+            next_logits = last_position_logits(logits)?;
+            cached_len = context_len;
+        }
+    }
+
+    decode_tokens(tokenizer, &tokens)
+}
+
+/// Reference uncached generation that re-runs the full context window every step.
+///
+/// Mainly useful for tests and as a baseline when benchmarking [`generate`].
+pub fn generate_without_cache<B: Backend>(
+    model: &SimpleGptModel<B>,
+    tokenizer: &CharTokenizer,
+    prompt: &str,
+    max_new_tokens: usize,
+    sampling: &SamplingConfig,
+    device: &B::Device,
+) -> Result<String> {
+    let mut tokens = encode_prompt(tokenizer, prompt, max_new_tokens)?;
     let mut rng = StdRng::seed_from_u64(sampling.seed);
     let context_len = model.max_context();
 
     for _ in 0..max_new_tokens {
         let start = tokens.len().saturating_sub(context_len);
         let window = &tokens[start..];
-        let seq_len = window.len();
-        let ids: Vec<B::IntElem> = window
-            .iter()
-            .map(|&id| (id as i64).elem::<B::IntElem>())
-            .collect();
-        let input = Tensor::<B, 2, Int>::from_data(TensorData::new(ids, [1, seq_len]), device);
-
+        let input = ids_tensor::<B>(window, device);
         let logits = model.forward(input);
-        let [_, _, vocab_size] = logits.dims();
-        let last_logits = logits
-            .slice([0..1, seq_len - 1..seq_len])
-            .reshape([vocab_size])
-            .into_data()
-            .convert::<f32>();
-        let logits_vec = last_logits
-            .to_vec::<f32>()
-            .map_err(|err| anyhow::anyhow!("failed to read logits: {err:?}"))?;
-
-        let next = sample_token(&logits_vec, sampling, &mut rng);
-        tokens.push(next);
+        let next_logits = last_position_logits(logits)?;
+        tokens.push(sample_token(&next_logits, sampling, &mut rng));
     }
 
-    tokenizer
-        .decode(&tokens)
-        .map_err(|err| anyhow::anyhow!("failed to decode generated tokens: {err}"))
+    decode_tokens(tokenizer, &tokens)
 }
 
 #[cfg(test)]
@@ -294,6 +367,18 @@ mod tests {
         .unwrap();
         assert!(greedy.starts_with("the "));
         assert_eq!(greedy.chars().count(), 4 + 12);
+        // Cached decoding (including the context-window rebuild path, since
+        // 4 + 12 > context_len=8) must match the uncached reference.
+        let greedy_ref = generate_without_cache(
+            &artifact.model,
+            &artifact.tokenizer,
+            "the ",
+            12,
+            &SamplingConfig::greedy(),
+            &device,
+        )
+        .unwrap();
+        assert_eq!(greedy, greedy_ref);
 
         let sampled_cfg = SamplingConfig {
             temperature: 0.8,
@@ -320,6 +405,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(a, b);
+        let a_ref = generate_without_cache(
+            &artifact.model,
+            &artifact.tokenizer,
+            "the ",
+            6,
+            &sampled_cfg,
+            &device,
+        )
+        .unwrap();
+        assert_eq!(a, a_ref);
+
+        // Prompt longer than the context window is cropped identically.
+        let long_prompt = "the quick brown fox";
+        let cached = generate(
+            &artifact.model,
+            &artifact.tokenizer,
+            long_prompt,
+            4,
+            &SamplingConfig::greedy(),
+            &device,
+        )
+        .unwrap();
+        let uncached = generate_without_cache(
+            &artifact.model,
+            &artifact.tokenizer,
+            long_prompt,
+            4,
+            &SamplingConfig::greedy(),
+            &device,
+        )
+        .unwrap();
+        assert_eq!(cached, uncached);
+        assert!(cached.starts_with(long_prompt));
 
         std::fs::remove_dir_all(&dir).ok();
     }

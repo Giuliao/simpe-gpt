@@ -7,7 +7,30 @@ use burn::{
     prelude::*,
 };
 
+use super::mha::LayerKvCache;
 use super::transformer::{TransformerBlock, TransformerBlockConfig};
+
+/// Per-layer K/V cache for incremental autoregressive decoding.
+#[derive(Debug, Clone)]
+pub struct KvCache<B: Backend> {
+    pub layers: Vec<Option<LayerKvCache<B>>>,
+}
+
+impl<B: Backend> KvCache<B> {
+    pub fn new() -> Self {
+        Self { layers: Vec::new() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.iter().all(|layer| layer.is_none())
+    }
+}
+
+impl<B: Backend> Default for KvCache<B> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Module, Debug)]
 pub struct SimpleGptModel<B: Backend> {
@@ -33,6 +56,51 @@ impl<B: Backend> SimpleGptModel<B> {
         x = self.drop_emb.forward(x);
         for block in &self.trf_blocks {
             x = block.forward(x);
+        }
+        x = self.final_norm.forward(x);
+        self.out_head.forward(x)
+    }
+
+    /// Incremental forward pass using (and updating) a K/V cache.
+    ///
+    /// `input` contains only tokens that have not been passed through the model
+    /// yet. The output has shape `[batch_size, input_len, vocab_size]`, matching
+    /// the corresponding suffix of a full [`SimpleGptModel::forward`] call.
+    pub fn forward_with_cache(
+        &self,
+        input: Tensor<B, 2, Int>,
+        cache: &mut KvCache<B>,
+    ) -> Tensor<B, 3> {
+        let [batch_size, seq_len] = input.shape().dims();
+        if cache.layers.len() != self.trf_blocks.len() {
+            cache.layers = (0..self.trf_blocks.len()).map(|_| None).collect();
+        }
+        let position_offset = cache
+            .layers
+            .first()
+            .and_then(|layer| layer.as_ref())
+            .map(|layer| layer.key.dims()[2])
+            .unwrap_or(0);
+        assert!(
+            position_offset + seq_len <= self.max_context(),
+            "KV cache sequence length {} exceeds context length {}",
+            position_offset + seq_len,
+            self.max_context()
+        );
+
+        let tok_embeds = self.tok_emb.forward(input.clone());
+        let pos_indices = Tensor::<B, 1, Int>::arange(
+            position_offset as i64..(position_offset + seq_len) as i64,
+            &input.device(),
+        );
+        let pos_embeds = self
+            .pos_emb
+            .forward(pos_indices.unsqueeze().repeat(&[batch_size, 0]));
+
+        let mut x = tok_embeds + pos_embeds;
+        x = self.drop_emb.forward(x);
+        for (block, layer_cache) in self.trf_blocks.iter().zip(cache.layers.iter_mut()) {
+            x = block.forward_with_cache(x, layer_cache, position_offset);
         }
         x = self.final_norm.forward(x);
         self.out_head.forward(x)
@@ -188,5 +256,33 @@ mod tests {
         let input = int_tensor((0..8).collect(), [1, 8], &device);
         let logits = model.forward(input);
         assert_eq!(logits.dims(), [1, 8, 32]);
+    }
+
+    #[test]
+    fn cached_forward_matches_full_forward() {
+        let device = Default::default();
+        let model = test_config().init::<TestBackend>(&device);
+        let tokens: Vec<i32> = vec![3, 1, 4, 1, 5, 9, 2, 6];
+        let full = model.forward(int_tensor(tokens.clone(), [1, 8], &device));
+
+        let mut cache = KvCache::new();
+        // Prefill the first three tokens at once, then decode one token at a time.
+        let prefill = model.forward_with_cache(
+            int_tensor(tokens[..3].to_vec(), [1, 3], &device),
+            &mut cache,
+        );
+        assert!(prefill.all_close(full.clone().slice([0..1, 0..3]), Some(1e-4), Some(1e-5)));
+        assert_eq!(cache.layers.len(), 2);
+        assert!(!cache.is_empty());
+
+        for i in 3..tokens.len() {
+            let logits =
+                model.forward_with_cache(int_tensor(vec![tokens[i]], [1, 1], &device), &mut cache);
+            let expected = full.clone().slice([0..1, i..i + 1]);
+            assert!(
+                logits.all_close(expected, Some(1e-4), Some(1e-5)),
+                "cached logits differ at position {i}"
+            );
+        }
     }
 }

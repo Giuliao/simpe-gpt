@@ -5,7 +5,7 @@ use burn::{
 };
 
 use super::feedforward::{FeedForward, FeedForwardConfig};
-use super::mha::{MultiHeadAttention, MultiHeadAttentionConfig};
+use super::mha::{LayerKvCache, MultiHeadAttention, MultiHeadAttentionConfig};
 
 #[derive(Module, Debug)]
 pub struct TransformerBlock<B: Backend> {
@@ -21,6 +21,26 @@ impl<B: Backend> TransformerBlock<B> {
         let shortcut = x.clone();
         let x = self.norm1.forward(x);
         let x = self.att.forward(x);
+        let x = self.drop_shortcut.forward(x);
+        let x = x + shortcut;
+
+        let shortcut = x.clone();
+        let x = self.norm2.forward(x);
+        let x = self.ff.forward(x);
+        let x = self.drop_shortcut.forward(x);
+        x + shortcut
+    }
+
+    /// Forward only new tokens using the cached keys/values of this block.
+    pub fn forward_with_cache(
+        &self,
+        x: Tensor<B, 3>,
+        cache: &mut Option<LayerKvCache<B>>,
+        position_offset: usize,
+    ) -> Tensor<B, 3> {
+        let shortcut = x.clone();
+        let x = self.norm1.forward(x);
+        let x = self.att.forward_with_cache(x, cache, position_offset);
         let x = self.drop_shortcut.forward(x);
         let x = x + shortcut;
 
