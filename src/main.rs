@@ -1,7 +1,5 @@
-mod model;
-
-use crate::model::gpt::SimpleGptConfig;
 use burn::backend::Wgpu;
+use simple_gpt_rs::model::gpt::SimpleGptConfig;
 
 fn main() {
     type MyBackend = Wgpu<f32, i32>;
