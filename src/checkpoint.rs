@@ -6,10 +6,32 @@ use burn::prelude::*;
 use burn::record::{CompactRecorder, Recorder};
 
 use crate::model::gpt::{SimpleGptConfig, SimpleGptModel};
+use crate::tokenizer::CharTokenizer;
+use crate::train::TrainConfig;
 
 pub const CONFIG_FILE: &str = "config.json";
 pub const TOKENIZER_FILE: &str = "tokenizer.json";
 pub const MODEL_FILE: &str = "model";
+
+/// Everything needed to run inference from a saved artifact directory.
+pub struct LoadedArtifact<B: Backend> {
+    pub model: SimpleGptModel<B>,
+    pub tokenizer: CharTokenizer,
+    pub config: TrainConfig,
+}
+
+/// Load config, tokenizer and model weights from a training artifact directory.
+pub fn load_artifact<B: Backend>(dir: &Path, device: &B::Device) -> Result<LoadedArtifact<B>> {
+    let config = TrainConfig::load(dir.join(CONFIG_FILE))?;
+    let tokenizer = CharTokenizer::load(dir.join(TOKENIZER_FILE))
+        .with_context(|| format!("failed to load tokenizer from {}", dir.display()))?;
+    let model = load_model::<B>(&config.model, dir, device)?;
+    Ok(LoadedArtifact {
+        model,
+        tokenizer,
+        config,
+    })
+}
 
 /// Save model weights under `dir/model.mpk` using Burn's compact recorder.
 pub fn save_model<B: Backend>(model: &SimpleGptModel<B>, dir: &Path) -> Result<()> {

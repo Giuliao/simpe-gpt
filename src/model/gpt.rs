@@ -44,6 +44,12 @@ impl<B: Backend> SimpleGptModel<B> {
         self.visit(&mut ParamCounter(&mut total));
         total
     }
+
+    /// Maximum sequence length the model was built for.
+    pub fn max_context(&self) -> usize {
+        let [context_len, _] = self.pos_emb.weight.dims();
+        context_len
+    }
 }
 
 struct ParamCounter<'a>(&'a mut usize);
