@@ -1,9 +1,8 @@
 use burn::{
     module::Module,
-    nn::{Dropout, LayerNorm},
+    nn::{Dropout, DropoutConfig, LayerNorm, LayerNormConfig},
     prelude::*,
 };
-use nn::{DropoutConfig, LayerNormConfig};
 
 use super::feedforward::{FeedForward, FeedForwardConfig};
 use super::mha::{MultiHeadAttention, MultiHeadAttentionConfig};
@@ -45,6 +44,11 @@ pub struct TransformerBlockConfig {
 
 impl TransformerBlockConfig {
     pub fn init<B: Backend>(&self, device: &B::Device) -> TransformerBlock<B> {
+        assert_eq!(
+            self.d_in, self.d_out,
+            "TransformerBlock currently requires d_in == d_out"
+        );
+
         TransformerBlock {
             att: MultiHeadAttentionConfig::new(
                 self.d_in,
@@ -55,7 +59,7 @@ impl TransformerBlockConfig {
                 self.bias,
             )
             .init(device),
-            ff: FeedForwardConfig::new(self.d_in, self.d_out).init(device),
+            ff: FeedForwardConfig::new(self.d_in).init(device),
             norm1: LayerNormConfig::new(self.d_in).init(device),
             norm2: LayerNormConfig::new(self.d_in).init(device),
             drop_shortcut: DropoutConfig::new(self.dropout).init(),
